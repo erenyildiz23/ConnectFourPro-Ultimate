@@ -5,8 +5,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import arena as server_arena
-from conftest import (DRAW_SEQUENCE, P1_VERTICAL_WIN, P2_VERTICAL_WIN, identity, login_token, play, start_match,
-                      wait_until)
+from conftest import (DRAW_SEQUENCE, P1_VERTICAL_WIN, P2_VERTICAL_WIN, identity, login_token, play, spy_lock,
+                      start_match, wait_until)
 
 T0 = datetime(2026, 11, 19, 12, 0, tzinfo=timezone.utc)
 DELAY = 5
@@ -584,6 +584,56 @@ class TestAfkTimeout:
         # Ikisi de kuyruga doner ve yeniden eslesir
         assert wait_until(lambda: len(a.events('game_joined')) == 2
                           and len(b.events('game_joined')) == 2)
+
+
+ARENA_DB = ('finish_tournament_game', 'set_player_paused', 'get_standings_rows')
+
+
+class TestArenaFinishOutsideLock:
+    def test_win_writes_without_lock(self, server, sio, arena_env, fake_db, monkeypatch):
+        calls = []
+        spy_lock(server, monkeypatch, ARENA_DB, calls)
+        (a, b), _ = hand_pair(server, sio, fake_db)
+        room_id = a.wait_for('game_joined')['room_id']
+        p1, p2 = (a, b) if a.events('game_joined')[0]['player_piece'] == 1 else (b, a)
+        play(room_id, p1, p2, P1_VERTICAL_WIN)
+        over = p1.wait_for('game_over')
+        assert len(p1.events('game_over')) == 1
+        assert sorted(over['arena']['points'].values()) == [0, 2]
+        assert ('finish_tournament_game', False) in calls
+        assert all(not held for _, held in calls), calls
+        # Oyuncular yine siradaki oyuna doner
+        assert wait_until(lambda: len(a.events('game_joined')) == 2)
+
+    def test_afk_timeout_pause_without_lock(self, server, sio, arena_env, fake_db, monkeypatch):
+        calls = []
+        spy_lock(server, monkeypatch, ARENA_DB, calls)
+        (a, b), _ = hand_pair(server, sio, fake_db)
+        joined = [a.wait_for('game_joined'), b.wait_for('game_joined')]
+        room_id = joined[0]['room_id']
+        c1, n1, c2, n2 = _seats((a, b), ('alice', 'bob'), joined)
+        TestAfkTimeout._moves(server, room_id, [(c1, 3, 1)])
+        arena_env['mono'].advance(1000)
+        assert server.enforce_move_deadlines() == 1
+        assert c1.wait_for('game_over')['detail'] == 'timeout'
+        assert fake_db.paused_calls == [(1, n2, True)]
+        assert ('set_player_paused', False) in calls
+        assert all(not held for _, held in calls), calls
+
+    def test_first_move_abort_pause_without_lock(self, server, sio, arena_env, fake_db, monkeypatch):
+        calls = []
+        spy_lock(server, monkeypatch, ARENA_DB, calls)
+        (a, b), _ = hand_pair(server, sio, fake_db)
+        joined = a.wait_for('game_joined')
+        culprit = 'alice' if joined['player_piece'] == 1 else 'bob'
+        other = 'bob' if culprit == 'alice' else 'alice'
+        arena_env['mono'].advance(DELAY + ABORT + NET + 0.5)
+        assert server.enforce_move_deadlines() == 1
+        assert a.wait_for('game_over')['reason'] == 'aborted'
+        assert fake_db.paused_calls == [(1, culprit, True)]
+        assert ('set_player_paused', False) in calls
+        assert all(not held for _, held in calls), calls
+        assert queue_names(server, 1) == [other]
 
 
 def running_tournament(tid=1):

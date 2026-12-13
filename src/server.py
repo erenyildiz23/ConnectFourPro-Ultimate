@@ -31,7 +31,7 @@ import string
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from flask import Flask, abort, jsonify, redirect, request, send_from_directory
 from flask_socketio import SocketIO, close_room, emit, join_room, leave_room
@@ -60,7 +60,60 @@ config.get_logger("werkzeug").setLevel("ERROR")
 GAMES: Dict[str, Dict[str, Any]] = {}
 # sid -> username
 CONNECTED_USERS: Dict[str, str] = {}
-GAMES_LOCK = threading.RLock()
+
+
+class _GamesLock:
+    """
+    GAMES_LOCK: yeniden girilebilir kilit + kilit birakildiktan sonra calisan isler.
+    after_release(fn) ile birakilan is, bu is parcacigi kilidi en distan biraktiginda
+    (with blogu bitince) kilit DISINDA calisir; kilit tutulmuyorsa hemen calisir. Yavas
+    veritabani islemleri (oyun sonu) boylece diger odalarin hamlelerini bekletmez.
+    Yalnizca `with GAMES_LOCK:` ile kullanilir; acquire/release isleri calistirmaz.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def _state(self) -> Dict[str, Any]:
+        st = getattr(self._local, 'st', None)
+        if st is None:
+            st = self._local.st = {'depth': 0, 'jobs': []}
+        return st
+
+    def __enter__(self) -> '_GamesLock':
+        self._lock.acquire()
+        self._state()['depth'] += 1
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        st = self._state()
+        st['depth'] -= 1
+        self._lock.release()
+        if st['depth'] == 0:
+            while st['jobs']:
+                job = st['jobs'].pop(0)
+                try:
+                    job()
+                except Exception:
+                    log.exception("Kilit sonrasi is hatasi")
+        return False
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def after_release(self, job: Callable[[], None]) -> None:
+        st = self._state()
+        if st['depth'] == 0:
+            job()
+        else:
+            st['jobs'].append(job)
+
+
+GAMES_LOCK = _GamesLock()
 # Hizli eslesme kuyrugu (GAMES_LOCK altinda degisir): {'sid', 'uid', 'info', 'auth'};
 # ilk giren P1 olur. Ayni kimlik (uid, auth) ve ayni soket kuyrukta en fazla bir kez bulunur.
 QUICK_QUEUE: List[Dict[str, Any]] = []
@@ -550,7 +603,9 @@ def _finish_game(room_id: str, room: dict, reason: str = 'normal',
                  forfeit_loser: Optional[int] = None, detail: Optional[str] = None) -> None:
     """
     Oyunu sonlandirir: ELO gunceller, oyunu kaydeder, odaya game_over yayinlar.
-    GAMES_LOCK tutulurken cagrilmalidir.
+    GAMES_LOCK tutulurken cagrilmalidir. Oyun durumu hemen (kilit altinda) biter; veritabani
+    yazimi ve game_over kilit birakildiktan sonra yapilir (_finish_game_after). Arada oda
+    'finishing' durumundadir: rovans baslamaz, yeniden baglanana sonuc henuz verilmez.
     """
     game: ConnectFourGame = room['game']
     _clock_settle(room)   # Biten oyunun saati son haliyle donar
@@ -560,6 +615,8 @@ def _finish_game(room_id: str, room: dict, reason: str = 'normal',
     room['end_reason'] = reason
     room['turn_deadline'] = None
     room['last_move_at'] = time.time()
+    room['finishing'] = True
+    room['result'] = None
 
     p1_uid, p2_uid = room['p1_uid'], room['p2_uid']
     winner_uid = loser_uid = None
@@ -568,10 +625,6 @@ def _finish_game(room_id: str, room: dict, reason: str = 'normal',
         loser_uid = _uid_of(room, other_player(game.winner))
 
     log.info("Oyun bitti: oda=%s kazanan=%s neden=%s", room_id, game.winner, reason)
-    elo_changes = {'p1': 0, 'p2': 0}
-    new_ratings = {'p1': None, 'p2': None}
-    moves = str(game.move_history)
-
     # Sadece iki kimligi de token ile dogrulanmis oyuncular puanlanir/kaydedilir
     rated = room['p1_auth'] and room['p2_auth']
     # Turnuva oyunu, turnuva hala suruyorsa (ARENAS'ta) sayilir: ends_at sonrasi eslestirme
@@ -581,68 +634,107 @@ def _finish_game(room_id: str, room: dict, reason: str = 'normal',
         with ARENAS_LOCK:
             if tid not in ARENAS or not (rated and p2_uid):
                 tid = None
-    arena_outcome = None
+    afk = None
+    if (tid is not None and detail == 'timeout' and forfeit_loser is not None
+            and _moves_by(game, forfeit_loser) == 0):
+        # Bu oyunda hic hamle yapmadan suresi biten (AFK, or. P2) duraklatilir; yoksa her
+        # yeni eslesmede rakibin suresini bosa harcar. Ilk hamle iptaliyle ayni yol.
+        afk = str(_uid_of(room, forfeit_loser))
+    end = {
+        'room_id': room_id, 'room': room, 'game_no': room['game_no'], 'winner': game.winner,
+        'p1_uid': p1_uid, 'p2_uid': p2_uid, 'winner_uid': winner_uid, 'loser_uid': loser_uid,
+        'moves': str(game.move_history), 'move_count': len(game.move_history),
+        'reason': reason, 'detail': detail, 'rated': rated, 'tid': tid, 'afk': afk,
+    }
+    GAMES_LOCK.after_release(lambda: _finish_game_after(end))
+
+
+def _finish_game_db(end: Dict[str, Any]) -> Dict[str, Any]:
+    """Oyun sonu veritabani isleri; kilit DISINDA calisir. (ELO degisimi, yeni puanlar,
+    arena sonucu, arena satirlari, puan durumu) dondurur."""
+    p1_uid, p2_uid, tid = end['p1_uid'], end['p2_uid'], end['tid']
+    winner_uid, loser_uid, moves, reason = end['winner_uid'], end['loser_uid'], end['moves'], end['reason']
+    out: Dict[str, Any] = {'change': 0, 'ratings': {'p1': None, 'p2': None},
+                           'arena': None, 'rows': None, 'standings': None}
     if tid is not None:
         # Turnuva oyunu: ELO, oyun kaydi ve iki oyuncunun puani tek islemde (spec 8.2);
         # yazilamazsa hicbiri yazilmaz (None), oyun yine biter
-        arena_outcome = db.finish_tournament_game(
+        outcome = db.finish_tournament_game(
             tid, str(p1_uid), str(p2_uid), str(winner_uid) if winner_uid else None, moves, reason)
-        change = arena_outcome['winner_change'] if arena_outcome else 0
-    elif rated and winner_uid and loser_uid:
-        change = db.update_elo_by_username(str(winner_uid), str(loser_uid))['winner_change']
+        out['arena'] = outcome
+        out['change'] = outcome['winner_change'] if outcome else 0
+    elif end['rated'] and winner_uid and loser_uid:
+        out['change'] = db.update_elo_by_username(str(winner_uid), str(loser_uid))['winner_change']
         db.record_game(str(p1_uid), str(p2_uid), str(winner_uid), moves, reason)
-    else:
-        change = 0
-        if rated and game.winner is None and p2_uid:
-            db.record_game(str(p1_uid), str(p2_uid), None, moves, reason)  # Beraberlik (FR-10)
+    elif end['rated'] and end['winner'] is None and p2_uid:
+        db.record_game(str(p1_uid), str(p2_uid), None, moves, reason)  # Beraberlik (FR-10)
 
-    if winner_uid and loser_uid:
-        winner_key = 'p1' if game.winner == PLAYER1_PIECE else 'p2'
+    if winner_uid and loser_uid and out['change']:   # Misafir oyunlarinda ELO bildirimi yok
+        for key, uid in (('p1', p1_uid), ('p2', p2_uid)):
+            out['ratings'][key] = get_user_info(uid).get('rating', config.DEFAULT_RATING)
+
+    if tid is not None:
+        if out['arena'] is not None:
+            rows = [{'username': u, 'paused': r['paused']} for u, r in out['arena']['rows'].items()]
+        else:
+            rows = db.get_standings_rows(tid)   # yalnizca duraklatma bilgisi icin
+        afk = end['afk']
+        if afk is not None and db.set_player_paused(tid, afk, True):
+            rows = [dict(r, paused=True) if r['username'] == afk else r for r in rows]
+        out['rows'] = rows
+        out['standings'] = _standings_payload(tid)
+    return out
+
+
+def _finish_game_after(end: Dict[str, Any]) -> None:
+    """_finish_game'in kilit sonrasi kismi: veritabani (kilitsiz), sonra sonuc ve yayinlar
+    (kilit altinda). Veritabani hatasinda oyun yine puansiz sonuclanir."""
+    try:
+        out = _finish_game_db(end)
+    except Exception:
+        log.exception("Oyun sonu veritabani hatasi: oda=%s", end['room_id'])
+        out = {'change': 0, 'ratings': {'p1': None, 'p2': None},
+               'arena': None, 'rows': [], 'standings': None}
+    room, tid, change = end['room'], end['tid'], out['change']
+    elo_changes = {'p1': 0, 'p2': 0}
+    if end['winner_uid'] and end['loser_uid']:
+        winner_key = 'p1' if end['winner'] == PLAYER1_PIECE else 'p2'
         loser_key = 'p2' if winner_key == 'p1' else 'p1'
         elo_changes[winner_key], elo_changes[loser_key] = change, -change
-        if change:  # Misafir oyunlarinda ELO bildirimi gonderilmez
+    result = {
+        'winner': end['winner'],
+        'winner_uid': end['winner_uid'],
+        'elo_changes': elo_changes,
+        'new_ratings': out['ratings'],   # Istemci olay sirasina bagli kalmadan ELO'yu gosterebilsin
+        'move_count': end['move_count'],
+        'reason': end['reason'],
+        # Eski istemciler `reason`a bakar; ayrinti ('timeout', 'disconnect', 'leave') ek bilgidir
+        'detail': end['detail'],
+    }
+    if tid is not None:
+        # Hukmen galibiyet de galibiyettir (spec 3a); puanlar kullanici adina gore
+        points = out['arena']['points'] if out['arena'] is not None else {}
+        result['arena'] = {'tournament_id': tid, 'points': points}
+    with GAMES_LOCK:
+        if room.get('game_no') != end['game_no']:
+            return   # Oda baska bir oyuna gecmis (olmamali: finishing rovansi engeller)
+        if change:
             for key, piece in (('p1', PLAYER1_PIECE), ('p2', PLAYER2_PIECE)):
-                new_ratings[key] = get_user_info(_uid_of(room, piece)).get('rating', config.DEFAULT_RATING)
                 sid = _sid_of(room, piece)
                 if sid and piece not in room['disconnected']:
                     socketio.emit('elo_update', {
-                        'new_elo': new_ratings[key],
+                        'new_elo': out['ratings'][key],
                         'change': elo_changes[key],
-                        'winner': piece == game.winner,
+                        'winner': piece == end['winner'],
                     }, to=sid)
-
-    result = {
-        'winner': game.winner,
-        'winner_uid': winner_uid,
-        'elo_changes': elo_changes,
-        'new_ratings': new_ratings,     # Istemci olay sirasina bagli kalmadan ELO'yu gosterebilsin
-        'move_count': len(game.move_history),
-        'reason': reason,
-        # Eski istemciler `reason`a bakar; ayrinti ('timeout', 'disconnect', 'leave') ek bilgidir
-        'detail': detail,
-    }
-    arena_rows = None
-    if tid is not None:
-        # Hukmen galibiyet de galibiyettir (spec 3a); puanlar kullanici adina gore
-        if arena_outcome is not None:
-            result['arena'] = {'tournament_id': tid, 'points': arena_outcome['points']}
-            arena_rows = [{'username': u, 'paused': r['paused']}
-                          for u, r in arena_outcome['rows'].items()]
-        else:
-            result['arena'] = {'tournament_id': tid, 'points': {}}
-            arena_rows = db.get_standings_rows(tid)   # yalnizca duraklatma bilgisi icin
-    room['result'] = result   # Oyuncu yokken biten oyuna sonradan donenlere game_joined'da verilir
-    socketio.emit('game_over', result, to=room_id)
-    if arena_rows is not None:
-        if detail == 'timeout' and forfeit_loser is not None and _moves_by(game, forfeit_loser) == 0:
-            # Bu oyunda hic hamle yapmadan suresi biten (AFK, or. P2) duraklatilir; yoksa her
-            # yeni eslesmede rakibin suresini bosa harcar. Ilk hamle iptaliyle ayni yol.
-            afk = str(_uid_of(room, forfeit_loser))
-            if db.set_player_paused(tid, afk, True):
-                arena_rows = [dict(r, paused=True) if r['username'] == afk else r
-                              for r in arena_rows]
-        _broadcast_standings(tid)
-        _arena_requeue_locked(tid, room, (PLAYER1_PIECE, PLAYER2_PIECE), arena_rows)
+        room['result'] = result   # Oyuncu yokken biten oyuna sonradan donenlere game_joined'da verilir
+        room['finishing'] = False
+        socketio.emit('game_over', result, to=end['room_id'])
+        if tid is not None:
+            if out['standings'] is not None:
+                socketio.emit('arena_standings', {'tournament_id': tid, 'standings': out['standings']},
+                              to=f"arena:{tid}")
+            _arena_requeue_locked(tid, room, (PLAYER1_PIECE, PLAYER2_PIECE), out['rows'])
 
 
 def _moves_by(game: ConnectFourGame, piece: int) -> int:
@@ -657,7 +749,8 @@ def _abort_game(room_id: str, room: dict, culprit: Optional[int] = None) -> None
     oyun veritabanina kaydedilmez (sonuc da kayip da yok). GAMES_LOCK tutulurken cagrilir.
     Eski istemciler bilinmeyen reason'u kazanansiz sonuc (berabere) gibi gosterir.
     Turnuva oyununda puan/oyun sayisi degismez; sorumlu (culprit: pencere dolarken sirasi
-    gelen ya da pencerede ayrilan) duraklatilir, rakibi kuyruga doner (spec 3a).
+    gelen ya da pencerede ayrilan) duraklatilir, rakibi kuyruga doner (spec 3a). Duraklatma
+    ve puan durumu (veritabani) kilit birakildiktan sonra yapilir.
     """
     game: ConnectFourGame = room['game']
     if culprit is None:
@@ -682,9 +775,19 @@ def _abort_game(room_id: str, room: dict, culprit: Optional[int] = None) -> None
         if tid not in ARENAS:
             tid = None   # Turnuva bittiyse duraklatma/kuyruk anlamsiz
     if tid is not None:
-        db.set_player_paused(tid, str(_uid_of(room, culprit)), True)
-        _broadcast_standings(tid)
-        _arena_requeue_locked(tid, room, (other_player(culprit),), db.get_standings_rows(tid))
+        culprit_uid = str(_uid_of(room, culprit))
+        game_no = room['game_no']
+
+        def after() -> None:
+            db.set_player_paused(tid, culprit_uid, True)
+            rows = db.get_standings_rows(tid)
+            standings = _standings_payload(tid)
+            with GAMES_LOCK:
+                socketio.emit('arena_standings', {'tournament_id': tid, 'standings': standings},
+                              to=f"arena:{tid}")
+                if room.get('game_no') == game_no:
+                    _arena_requeue_locked(tid, room, (other_player(culprit),), rows)
+        GAMES_LOCK.after_release(after)
 
 
 def _forfeit_after_grace(room_id: str, piece: int, disconnected_at: float) -> None:
@@ -1420,7 +1523,7 @@ def on_join_game(data):
                 'tournament_id': room.get('tournament_id'),
                 **_clock_fields(room),
             }
-            if game.game_over:
+            if game.game_over and room.get('result') is not None:
                 joined['result'] = room['result']   # Oyuncu yokken biten oyunun sonucu
             emit('game_joined', joined)
             if was_disconnected:
@@ -1455,7 +1558,7 @@ def on_join_game(data):
             'p1_info': room['p1_info'], 'p2_info': room['p2_info'],
             'game_no': room['game_no'], **_clock_fields(room),
         }
-        if game.game_over:
+        if game.game_over and room.get('result') is not None:
             spectator_view['result'] = room['result']
         emit('game_joined', spectator_view)
 
@@ -1773,7 +1876,7 @@ def _arena_requeue_locked(tid: int, room: dict, pieces: Tuple[int, ...],
     """Biten/iptal edilen turnuva oyunundan sonra bagli ve duraklatmamis oyunculari
     arena.ARENA_NEXT_GAME_DELAY sn sonra kuyruga geri alir ve eslestirir (spec 8.3: sonuc
     ekrani ve "Siradaki oyun" gorunsun). Eslestirme kapaliysa almaz. Bekleme arka plan
-    gorevindedir; sure 0 ise hemen islenir. GAMES_LOCK altinda cagrilir."""
+    gorevindedir; sure 0 ise kilit birakilir birakilmaz islenir. GAMES_LOCK altinda cagrilir."""
     with ARENAS_LOCK:
         a = ARENAS.get(tid)
         if not a or not _arena_pairing_open(a):
@@ -1788,7 +1891,8 @@ def _arena_requeue_locked(tid: int, room: dict, pieces: Tuple[int, ...],
     if not entries:
         return
     if arena.ARENA_NEXT_GAME_DELAY <= 0:
-        _arena_requeue_now(tid, entries)
+        # Bekleme yok: kilit birakilinca hemen (veritabani okumasi kilit disinda kalir)
+        GAMES_LOCK.after_release(lambda: _arena_requeue_now(tid, entries))
     else:
         socketio.start_background_task(_arena_requeue_later, tid, entries)
 
@@ -2112,8 +2216,8 @@ def on_rematch_request(data=None):
         if piece is None:
             _emit_error('Sadece oyuncular rovans isteyebilir')
             return
-        if not room['game'].game_over:
-            _emit_error('Oyun devam ediyor')
+        if not room['game'].game_over or room.get('finishing'):
+            _emit_error('Oyun devam ediyor')   # finishing: sonuc henuz yazilmadi
             return
         if piece in room['disconnected']:
             return   # Kopmus baglantinin gecikmis istegi: hayalet koltukla rovans baslamasin
