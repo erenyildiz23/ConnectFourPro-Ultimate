@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import arena as server_arena
 from conftest import (DRAW_SEQUENCE, P1_VERTICAL_WIN, P2_VERTICAL_WIN, identity, login_token, play, start_match,
                       wait_until)
 
@@ -112,6 +113,8 @@ class FakeArenaDb:
         self.rows = {}
         self.paused_calls = []
         self.recorded = []
+        self.finish_calls = 0
+        self.finish_fails = False
 
     def row(self, name):
         return self.rows.setdefault(name, {'username': name, 'rating': 1200, 'score': 0,
@@ -141,12 +144,28 @@ class FakeArenaDb:
     def update_elo_by_username(self, winner, loser):
         return {'winner_change': 0, 'loser_change': 0}
 
+    def finish_tournament_game(self, tid, p1, p2, winner, moves, end_reason='normal'):
+        # Gercek fonksiyon gibi: oyun kaydi + iki oyuncunun puani tek cagrida
+        self.finish_calls += 1
+        if self.finish_fails:
+            return None
+        self.recorded.append(((p1, p2, winner, moves, end_reason), {'tournament_id': tid}))
+        points, rows = {}, {}
+        for name in (p1, p2):
+            r = self.row(name)
+            outcome = 'D' if winner is None else ('W' if winner == name else 'L')
+            pts, streak = server_arena.score_result(outcome, r['streak'])
+            self.apply_tournament_result(tid, name, pts, streak, outcome)
+            points[name] = pts
+            rows[name] = {'paused': r['paused'], 'streak': streak}
+        return {'winner_change': 0, 'points': points, 'rows': rows}
+
 
 @pytest.fixture
 def fake_db(server, no_database, monkeypatch):
     f = FakeArenaDb()
     for name in ('get_standings_rows', 'apply_tournament_result', 'set_player_paused',
-                 'record_game', 'update_elo_by_username'):
+                 'record_game', 'update_elo_by_username', 'finish_tournament_game'):
         monkeypatch.setattr(server.db, name, getattr(f, name))
     return f
 
@@ -347,6 +366,27 @@ class TestArenaNoDb:
             play(ja['room_id'], p1, p2, P1_VERTICAL_WIN)
             assert wait_until(lambda n=n: len(a.events('game_over')) >= n)
         assert pieces[0] != pieces[1] and pieces[1] != pieces[2]
+
+    def test_finish_writes_through_one_atomic_call(self, server, sio, arena_env, fake_db):
+        (a, b), _ = hand_pair(server, sio, fake_db)
+        room_id = a.wait_for('game_joined')['room_id']
+        p1, p2 = (a, b) if a.events('game_joined')[0]['player_piece'] == 1 else (b, a)
+        play(room_id, p1, p2, P1_VERTICAL_WIN)
+        p1.wait_for('game_over')
+        assert fake_db.finish_calls == 1 and len(fake_db.recorded) == 1
+
+    def test_atomic_write_failure_still_ends_game_and_requeues(self, server, sio, arena_env, fake_db):
+        # Veritabani yazilamazsa oyun yine biter; puan verilmez, oyuncular siradaki oyuna doner
+        fake_db.finish_fails = True
+        (a, b), _ = hand_pair(server, sio, fake_db)
+        room_id = a.wait_for('game_joined')['room_id']
+        p1, p2 = (a, b) if a.events('game_joined')[0]['player_piece'] == 1 else (b, a)
+        play(room_id, p1, p2, P1_VERTICAL_WIN)
+        over = p1.wait_for('game_over')
+        assert over['arena'] == {'tournament_id': 1, 'points': {}}
+        assert over['elo_changes'] == {'p1': 0, 'p2': 0}
+        assert fake_db.rows['alice']['games_played'] == 0 and fake_db.recorded == []
+        assert wait_until(lambda: len(a.events('game_joined')) == 2)
 
     def test_rematch_ignored_in_tournament_room(self, server, sio, no_database):
         room_id, a, b = start_match(sio)
