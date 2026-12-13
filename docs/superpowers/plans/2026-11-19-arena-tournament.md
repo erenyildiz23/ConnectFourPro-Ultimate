@@ -15,7 +15,7 @@
 - Turnuva süresi yalnızca `15`, `30`, `60` dakika; başlangıç "hemen" ya da en geç **24 saat** sonra.
 - Açan ve katılan **kayıtlı** (token ile doğrulanmış, `auth=True`) olmalı; misafir yalnızca listeyi ve sıralamayı görür.
 - Bir kullanıcının aynı anda en fazla **1** `scheduled` veya `running` turnuvası (açan olarak).
-- Turnuva adı otomatik: `"<kullanıcı>'nın Arenası"`; serbest metin yok. (İstemci İngilizcede `"<user>'s Arena"` gösterir; sunucu yalnızca `creator` adını gönderir, adı istemci kurar.)
+- Turnuva adı otomatik: `"<kullanıcı>'<ilgi eki> Arenası"`; ek ünlü uyumuyla seçilir (Eren'in, Ayşe'nin, Murat'ın, Ali'nin Arenası); serbest metin yok. (İstemci İngilizcede `"<user>'s Arena"` gösterir; sunucu yalnızca `creator` adını gönderir, adı istemci kurar.)
 - Turnuva oyunları her zaman `time_control='3+2'`, puanlı (iki taraf `auth`), rövanş yok.
 - Puan: galibiyet 2, beraberlik 1, yenilgi 0; 3. art arda galibiyetten itibaren galibiyet 4; seri sürerken (streak ≥ 2) beraberlik 2 ve seriyi sıfırlar; yenilgi 0 ve seriyi sıfırlar; hükmen galibiyet = galibiyet; ilk hamle iptali sayılmaz.
 - Sıralama: puan ↓, oynanan oyun ↓, rating ↓.
@@ -228,7 +228,7 @@ def test_validate_create(): ...   # 15/30/60 ok; 20 -> 'bad_duration'; start 0 -
 - Consumes: Tasks 3–6 olay/REST sözleşmesi.
 - Produces:
   - `AppScreen.Tournaments`, `AppScreen.Tournament` (enum'a eklenir)
-  - `ArenaModel`: `TournamentSummary` (Id, Creator, DurationMinutes, StartsAt, EndsAt, Status, Players), `StandingRow` (Rank, Username, Score, GamesPlayed, Streak, OnFire, Paused, Recent), `static List<StandingRow> ParseStandings(JsonObject)`, `static string DisplayName(string creator, Lang lang)` → `"<c>'nın Arenası"` / `"<c>'s Arena"` (Türkçe ek ünlü uyumu gerekmez; sabit kalıp kullan)
+  - `ArenaModel`: `TournamentSummary` (Id, Creator, DurationMinutes, StartsAt, EndsAt, Status, Players), `StandingRow` (Rank, Username, Score, GamesPlayed, Streak, OnFire, Paused, Recent), `static List<StandingRow> ParseStandings(JsonObject)`, `static string DisplayName(string creator, Lang lang)` → `"<c>'<ilgi eki> Arenası"` / `"<c>'s Arena"`. Ek `TurkishGenitive(c)` ile ünlü uyumuna göre seçilir: son ünlüye göre ın/in/un/ün, ad ünlüyle bitiyorsa kaynaştırma n'si eklenir (nın/nin/nun/nün); 1–9 ile biten adda rakamın okunuşu kullanılır; 0, sembol veya ünlüsüz adda yedek "nın".
   - `GameSocket`: `CreateArena(int duration, int startInMinutes)`, `JoinArena(int id)`, `WatchArena(int id)`, `PauseArena(int id)`, `ResumeArena(int id)`
   - `AppController`: `OpenTournaments()`, `OpenTournament(int id)`, `CreateTournament(int duration, int startInMinutes)`, `JoinTournament()`, `ToggleArenaPause()`, özellikler `Tournaments`, `CurrentTournament`, `Standings`, `ArenaSecondsLeft`, `InArenaGame`; turnuva oyunu bitince rövanş yerine "Sıradaki oyun" durumu (`ArenaNextGamePending`); bağlantı geri gelince `paused=false` ise otomatik `JoinArena`.
 - [ ] **Step 1: Write failing tests** — standings parse, display name TR/EN, create flow emits `arena_create` with values, guest sees no create, join → `arena_join` and standings update on `arena_standings`, game_over with `arena` field → no rematch offered and next-game pending, reconnect re-joins when not paused, old server (no `arena_*` events) → no crash.
