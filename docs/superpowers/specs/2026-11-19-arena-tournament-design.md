@@ -30,7 +30,7 @@ canlı görür, oyunları puanlı olarak Elo'ya işlenir ve şüpheli oyuncular 
 - Süre: **15, 30 veya 60 dakika**.
 - Başlangıç: **hemen** ya da **en geç 24 saat sonra** seçilen bir saat.
 - Bir kullanıcının aynı anda en fazla **1** bekleyen veya süren turnuvası olabilir.
-- Turnuva adı: açanın adıyla otomatik ("<kullanıcı>'nın Arenası" / "<user>'s Arena"); serbest metin yok (küfür/denetim yükü yok).
+- Turnuva adı: açanın adıyla otomatik ("<kullanıcı>'<ilgi eki> Arenası" / "<user>'s Arena"; ek ünlü uyumuyla seçilir: Eren'in, Murat'ın, Ayşe'nin Arenası); serbest metin yok (küfür/denetim yükü yok).
 
 **Katılma ve oynama**
 - Başlamadan önce de, sürerken de katılınabilir; geç gelen kaybettiği süreyle girer.
