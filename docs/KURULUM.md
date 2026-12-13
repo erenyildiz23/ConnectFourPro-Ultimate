@@ -398,6 +398,19 @@ Ayarlar `render.yaml` içindedir: `DB_POOL_SIZE=5` (ücretsiz veritabanının ba
 
 **itch.io:** Oyunu itch.io'da tarayıcıda oynanan çok oyunculu bir oyun olarak yayınlamak için bkz. bölüm 14. Bu sunucu orada da gereklidir (odalar, giriş, sıralama).
 
+### 13.1 Arena hile kontrolü (isteğe bağlı)
+
+Biten Arena turnuvalarını `Arena hile kontrolu` iş akışı (`arena-cheat-check.yml`) her gün 03:30 UTC'de tarar. Kritik hamlelerin tamamını çözücüyle aynı oynayan oyuncuları GitHub issue olarak bildirir; taranan turnuvayı sunucuda "kontrol edildi" diye işaretler. Çalışması için iki ayar gerekir:
+
+| Ad | Nerede | Değer |
+|---|---|---|
+| `ARENA_CHECK_SECRET` | Render'da servis → **Environment** **ve** GitHub'da **Settings → Secrets and variables → Actions → Secrets** | İkisinde de **aynı** uzun rastgele değer. Üretmek için: `python -c "import secrets; print(secrets.token_hex(32))"` (ya da `openssl rand -hex 32`). Kısa veya tahmin edilebilir bir değer kullanmayın: bu uç noktada deneme sınırı yoktur. |
+| `CONNECT4_PUBLIC_SERVER_URL` | GitHub'da **Settings → Secrets and variables → Actions → Variables** | `https://ADRESINIZ.onrender.com` (sonda `/` yok). itch.io iş akışı da bunu kullanır (bölüm 14.1). |
+
+Bu ikisinden biri yoksa iş hata vermez, "atlandı" notuyla geçer. Sunucuda `ARENA_CHECK_SECRET` tanımlı değilse işaretleme ucu `503` döner.
+
+**İlk çalıştırma:** Ayarları girdikten sonra, planlı çalıştırmayı beklemeden Actions → **Arena hile kontrolu** → **Run workflow** ile **`dry_run` işaretli** bir çalıştırma yapın. Bu modda issue açılmaz ve turnuvalar işaretlenmez; yalnızca kimin işaretleneceği loga yazılır. Herkese açık bir issue geri alınması zor bir adım olduğu için çıktıyı inceledikten sonra planlı çalıştırmaya güvenin.
+
 ## 14. itch.io'da yayınlama
 
 itch.io yalnızca statik dosya barındırır: Unity WebGL build'i bir zip olarak yüklenir ve itch.io'nun kendi CDN adresinden (HTTPS) bir iframe içinde açılır. Oyun sunucusu bölüm 13'teki gibi başka yerde (Render) çalışmaya devam eder. Bu durumda oyun sayfası ile sunucu **farklı origin'lerdedir**, bu yüzden üç şey gerekir:
@@ -475,6 +488,8 @@ butler sürümü ve SHA-256 özeti iş akışında sabittir; anahtar yalnızca g
 | itch.io'da oyun kendi sayfasına (`html-classic.itch.zone`) bağlanmaya çalışıyor | Zip `make_itch_zip.py` ile üretilmemiş veya konsolda `[CF4] CF4_SERVER_URL ...` uyarısı var: adres `https://` ile başlamalı (bölüm 14) |
 | Actions'ta "itch.io WebGL" işi atlandı | Yalnızca `main`'de, Unity secret'ları ve `CONNECT4_PUBLIC_SERVER_URL` *variable*'ı tanımlıysa çalışır (bölüm 14.1, 3. adım) |
 | Actions'ta "Unity WebGL" işi "atlandı" diyor | Secret'lar eksik (bölüm 11.5) |
+| Actions'ta "Arena hile kontrolu" işi atlandı | `ARENA_CHECK_SECRET` secret'ı veya `CONNECT4_PUBLIC_SERVER_URL` *variable*'ı tanımlı değil (bölüm 13.1) |
+| Hile kontrolü logunda işaretleme `403` / `503` | `403`: GitHub ve Render'daki `ARENA_CHECK_SECRET` değerleri farklı. `503`: Render'da tanımlı değil (bölüm 13.1) |
 | Actions'ta Unity lisans hatası | E-posta/şifre doğru olmalı; 2 adımlı doğrulama kapalı olmalı; `UNITY_LICENSE` kullanıyorsanız dosyanın tamamı kopyalanmalı |
 | Seri lisansta "activation limit" / `Code 20111` hatası | id.unity.com → Subscriptions → aboneliğiniz → eski aktivasyonları kaldırın (CI normalde her işin sonunda iade eder) |
 | PowerShell'de `set ...` yazınca `PositionalParameterNotFound` | PowerShell'de `set` farklı bir komuttur: `$env:AD = "deger"` kullanın |

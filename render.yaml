@@ -22,3 +22,5 @@ services:
         value: INFO
       - key: CORS_ALLOWED_ORIGINS  # itch.io icin: https://html-classic.itch.zone,https://html.itch.zone,
         sync: false                # https://ADRES.onrender.com (docs/KURULUM.md -> 14); bos = yalnizca /play/
+      - key: ARENA_CHECK_SECRET    # Arena hile kontrolu ucu (/tournaments/<id>/checked); GitHub'daki
+        sync: false                # ayni adli secret ile ayni uzun rastgele deger (docs/KURULUM.md -> 13.1)
