@@ -220,6 +220,8 @@ def init_db() -> bool:
                 )
             ''')
             c.execute('ALTER TABLE games ADD COLUMN IF NOT EXISTS tournament_id INTEGER NULL')
+            # Turnuva oyunlari sorgusu (tournament_games) tum games tablosunu taramasin
+            c.execute('CREATE INDEX IF NOT EXISTS idx_games_tournament ON games (tournament_id)')
             c.execute('CREATE INDEX IF NOT EXISTS idx_tplayers_score '
                       'ON tournament_players (tournament_id, score DESC)')
             log.info("Schema verified")

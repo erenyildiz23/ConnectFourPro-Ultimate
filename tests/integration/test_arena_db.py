@@ -105,3 +105,26 @@ def test_delete_test_users_removes_tournament_rows(database):
     assert database.delete_test_users() == 1
     assert database.get_tournament(tid) is None
     assert database.get_user_by_username("alice") is not None
+
+
+def test_games_tournament_id_index_exists_and_is_used(database):
+    # Turnuva oyunlari sorgusu (tournament_games, hile kontrolu) games tablosunu bastan sona taramasin
+    with database.get_db_cursor() as c:
+        c.execute("SELECT indexdef FROM pg_indexes WHERE tablename = 'games' "
+                  "AND indexname = 'idx_games_tournament'")
+        row = c.fetchone()
+        assert row is not None
+        assert '(tournament_id)' in row['indexdef']
+        c.execute("SET LOCAL enable_seqscan = off")
+        c.execute("EXPLAIN SELECT game_id FROM games WHERE tournament_id = 1")
+        plan = ' '.join(r['QUERY PLAN'] for r in c.fetchall())
+        assert 'idx_games_tournament' in plan
+
+
+def test_init_db_twice_keeps_single_tournament_index(database):
+    # Geriye uyumlu: init_db her acilista calisir, indeks bir kez olusur
+    database.init_db()
+    with database.get_db_cursor() as c:
+        c.execute("SELECT COUNT(*) AS n FROM pg_indexes WHERE tablename = 'games' "
+                  "AND indexdef LIKE '%(tournament_id)%'")
+        assert c.fetchone()['n'] == 1
