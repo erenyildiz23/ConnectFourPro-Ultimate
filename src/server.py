@@ -1887,10 +1887,14 @@ def on_arena_create(data):
     if db.active_tournament_of_creator(username):
         _emit_error('Zaten acik bir turnuvaniz var')
         return
-    tid = db.create_tournament(username, duration, starts_at)
+    tid = db.create_tournament(username, duration, starts_at, exclusive=True)
     t = db.get_tournament(tid) if tid else None
     if not t:
-        _emit_error('Gecersiz istek')
+        # On kontrolden sonra baska bir sekme turnuva actiysa olusturma reddedildi
+        if tid is None and db.active_tournament_of_creator(username):
+            _emit_error('Zaten acik bir turnuvaniz var')
+        else:
+            _emit_error('Gecersiz istek')
         return
     log.info("Arena olusturuldu: #%s (%s, %d dk)", tid, username, duration)
     emit('arena_created', {'tournament': _serialize_tournament(t, 0)})

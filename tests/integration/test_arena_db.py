@@ -105,3 +105,30 @@ def test_delete_test_users_removes_tournament_rows(database):
     assert database.delete_test_users() == 1
     assert database.get_tournament(tid) is None
     assert database.get_user_by_username("alice") is not None
+
+
+def test_exclusive_create_refuses_second_active(database):
+    tid = _setup(database)
+    assert database.create_tournament("alice", 15, T0, exclusive=True) is None
+    database.set_tournament_status(tid, 'cancelled')
+    assert isinstance(database.create_tournament("alice", 15, T0, exclusive=True), int)
+
+
+def test_exclusive_create_concurrent_tabs_make_one(database):
+    # Ayni kullanicinin es zamanli olusturma istekleri: tam olarak biri basarili
+    import threading
+    database.create_user("alice", "pw")
+    n = 6
+    gate = threading.Barrier(n)
+    got = []
+
+    def make():
+        gate.wait()
+        got.append(database.create_tournament("alice", 15, T0, exclusive=True))
+    threads = [threading.Thread(target=make) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len([x for x in got if x]) == 1
+    assert database.active_tournament_of_creator("alice") is not None

@@ -469,16 +469,27 @@ _TOURNAMENT_FROM = 'FROM tournaments t JOIN users u ON u.user_id = t.creator_id'
 
 
 def create_tournament(creator_username: str, duration_minutes: int,
-                      starts_at: datetime) -> Optional[int]:
-    """Turnuva olusturur (bitis = baslangic + sure). Yaratici kayitli degilse None."""
+                      starts_at: datetime, exclusive: bool = False) -> Optional[int]:
+    """
+    Turnuva olusturur (bitis = baslangic + sure). Yaratici kayitli degilse None.
+    exclusive=True: yaraticinin planli/suren turnuvasi varsa olusturmaz (None). Kontrol ve
+    ekleme yaraticinin satiri kilitliyken tek islemde yapilir: iki sekmeden ayni anda
+    gelen istekler ikinci turnuvayi acamaz.
+    """
     try:
-        with get_db_cursor() as c:
+        with get_db_cursor(transaction=exclusive) as c:
             if not c:
                 return None
-            c.execute('SELECT user_id FROM users WHERE username = %s', (creator_username,))
+            lock = ' FOR UPDATE' if exclusive else ''
+            c.execute('SELECT user_id FROM users WHERE username = %s' + lock, (creator_username,))
             user = c.fetchone()
             if not user:
                 return None
+            if exclusive:
+                c.execute("SELECT 1 FROM tournaments WHERE creator_id = %s "
+                          "AND status IN ('scheduled', 'running') LIMIT 1", (user['user_id'],))
+                if c.fetchone():
+                    return None
             ends_at = starts_at + timedelta(minutes=duration_minutes)
             c.execute('INSERT INTO tournaments (creator_id, duration_minutes, starts_at, ends_at, status) '
                       "VALUES (%s, %s, %s, %s, 'scheduled') RETURNING id",

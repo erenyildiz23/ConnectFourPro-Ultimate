@@ -50,6 +50,25 @@ class TestArenaDb:
         assert made['status'] == 'scheduled' and made['players'] == 0
         assert isinstance(made['starts_at'], str) and isinstance(made['ends_at'], str)
 
+    def test_two_tabs_racing_create_only_one_tournament(self, sio, http, database, monkeypatch):
+        # Iki sekme on kontrolu ayni anda gecerse (ikisi de "acik turnuva yok" gorur)
+        # ikinci olusturma yine reddedilir: kontrol ve ekleme veritabaninda tek islemde
+        import server
+        real = server.db.active_tournament_of_creator
+        stale = [None, None]   # iki sekmenin on kontrolu de bos gorur; sonraki cagrilar gercek
+
+        def precheck(username):
+            return stale.pop() if stale else real(username)
+        monkeypatch.setattr(server.db, 'active_tournament_of_creator', precheck)
+        t = tok(http, 'alice')
+        a, b = sio(), sio()
+        a.emit('arena_create', {'token': t, 'duration': 15, 'start_in_minutes': 0})
+        a.wait_for('arena_created')
+        b.emit('arena_create', {'token': t, 'duration': 15, 'start_in_minutes': 0})
+        assert error_code(b) == 'arena_limit'
+        monkeypatch.undo()
+        assert len([x for x in database.list_tournaments(server._utcnow()) if x['creator'] == 'alice']) == 1
+
     def test_creator_limit_one_active(self, sio, http, database):
         c = create(sio, http)
         c.wait_for('arena_created')
