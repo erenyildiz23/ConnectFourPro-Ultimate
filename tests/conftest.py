@@ -262,3 +262,30 @@ def _is_up(requests, url):
         return requests.get(f"{url}/health", timeout=0.5).status_code == 200
     except Exception:
         return False
+
+
+def lock_held_elsewhere(lock) -> bool:
+    """Kilit su an baska bir is parcaciginda (cagiran) tutuluyor mu?"""
+    import threading
+    res = []
+
+    def probe():
+        ok = lock.acquire(timeout=0.2)
+        if ok:
+            lock.release()
+        res.append(ok)
+    t = threading.Thread(target=probe)
+    t.start()
+    t.join()
+    return not res[0]
+
+
+def spy_lock(server, monkeypatch, names, calls):
+    """server.db fonksiyonlarini sarar: her cagrida (ad, GAMES_LOCK tutuluyor mu) kaydeder."""
+    for name in names:
+        real = getattr(server.db, name)
+
+        def wrapped(*args, _real=real, _name=name, **kwargs):
+            calls.append((_name, lock_held_elsewhere(server.GAMES_LOCK)))
+            return _real(*args, **kwargs)
+        monkeypatch.setattr(server.db, name, wrapped)
