@@ -91,12 +91,16 @@ class _GamesLock:
         st['depth'] -= 1
         self._lock.release()
         if st['depth'] == 0:
-            while st['jobs']:
-                job = st['jobs'].pop(0)
-                try:
-                    job()
-                except Exception:
-                    log.exception("Kilit sonrasi is hatasi")
+            try:
+                while st['jobs']:
+                    job = st['jobs'].pop(0)
+                    try:
+                        job()
+                    except Exception:
+                        log.exception("Kilit sonrasi is hatasi")
+            except BaseException:
+                st['jobs'].clear()   # Kalan isler sonraki ilgisiz istekte calismasin
+                raise
         return False
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
@@ -670,8 +674,13 @@ def _finish_game_db(end: Dict[str, Any]) -> Dict[str, Any]:
         db.record_game(str(p1_uid), str(p2_uid), None, moves, reason)  # Beraberlik (FR-10)
 
     if winner_uid and loser_uid and out['change']:   # Misafir oyunlarinda ELO bildirimi yok
-        for key, uid in (('p1', p1_uid), ('p2', p2_uid)):
-            out['ratings'][key] = get_user_info(uid).get('rating', config.DEFAULT_RATING)
+        try:
+            for key, uid in (('p1', p1_uid), ('p2', p2_uid)):
+                out['ratings'][key] = get_user_info(uid).get('rating', config.DEFAULT_RATING)
+        except Exception:
+            # ELO yazildi; yalnizca yeni puan okunamadi (istemci degisimi yine gosterir)
+            log.exception("Oyun sonu puan okuma hatasi")
+            out['ratings'] = {'p1': None, 'p2': None}
 
     if tid is not None:
         if out['arena'] is not None:
@@ -718,6 +727,9 @@ def _finish_game_after(end: Dict[str, Any]) -> None:
     with GAMES_LOCK:
         if room.get('game_no') != end['game_no']:
             return   # Oda baska bir oyuna gecmis (olmamali: finishing rovansi engeller)
+        # Once durum: sonraki bir yayin patlasa da oda 'finishing'de takili kalmaz
+        room['result'] = result   # Oyuncu yokken biten oyuna sonradan donenlere game_joined'da verilir
+        room['finishing'] = False
         if change:
             for key, piece in (('p1', PLAYER1_PIECE), ('p2', PLAYER2_PIECE)):
                 sid = _sid_of(room, piece)
@@ -727,8 +739,6 @@ def _finish_game_after(end: Dict[str, Any]) -> None:
                         'change': elo_changes[key],
                         'winner': piece == end['winner'],
                     }, to=sid)
-        room['result'] = result   # Oyuncu yokken biten oyuna sonradan donenlere game_joined'da verilir
-        room['finishing'] = False
         socketio.emit('game_over', result, to=end['room_id'])
         if tid is not None:
             if out['standings'] is not None:
@@ -937,7 +947,8 @@ def _load_arenas_from_db() -> None:
 def _arena_live_games(tid: int) -> int:
     with GAMES_LOCK:
         return sum(1 for r in GAMES.values()
-                   if r.get('tournament_id') == tid and not r['game'].game_over)
+                   if r.get('tournament_id') == tid
+                   and (not r['game'].game_over or r.get('finishing')))   # puan henuz yazilmadi
 
 
 def _arena_finish(tid: int, status: str, ends_at: Any) -> None:
