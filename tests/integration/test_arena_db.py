@@ -105,3 +105,84 @@ def test_delete_test_users_removes_tournament_rows(database):
     assert database.delete_test_users() == 1
     assert database.get_tournament(tid) is None
     assert database.get_user_by_username("alice") is not None
+
+
+# --- Arena oyun sonu: ELO + oyun kaydi + turnuva puani tek islemde (spec 8.2) ---
+
+def _members(database):
+    tid = _setup(database)
+    database.join_tournament(tid, "alice")
+    database.join_tournament(tid, "bob")
+    return tid
+
+
+def _user(database, name):
+    return database.get_user_by_username(name)
+
+
+def _standing(database, tid, name):
+    return next(r for r in database.get_standings_rows(tid) if r['username'] == name)
+
+
+def test_finish_tournament_game_writes_elo_game_and_score(database):
+    tid = _members(database)
+    out = database.finish_tournament_game(tid, "alice", "bob", "alice", "[0, 1, 0, 1, 0, 1, 0]", 'normal')
+    change = out['winner_change']
+    assert change > 0
+    assert out['points'] == {"alice": 2, "bob": 0}
+    assert out['rows'] == {"alice": {'paused': False, 'streak': 1}, "bob": {'paused': False, 'streak': 0}}
+    a, b = _user(database, "alice"), _user(database, "bob")
+    assert (a['rating'], a['wins']) == (1200 + change, 1)
+    assert (b['rating'], b['losses']) == (1200 - change, 1)
+    games = database.tournament_games(tid)
+    assert len(games) == 1 and games[0]['winner'] == "alice"
+    assert games[0]['moves'] == [0, 1, 0, 1, 0, 1, 0]
+    sa = _standing(database, tid, "alice")
+    assert (sa['score'], sa['games_played'], sa['streak'], sa['recent']) == (2, 1, 1, "W")
+    sb = _standing(database, tid, "bob")
+    assert (sb['score'], sb['games_played'], sb['streak'], sb['recent']) == (0, 1, 0, "L")
+
+
+def test_finish_tournament_game_streak_uses_stored_streak(database):
+    tid = _members(database)
+    got = [database.finish_tournament_game(tid, "alice", "bob", "alice", "[]", 'normal')['points']["alice"]
+           for _ in range(3)]
+    assert got == [2, 2, 4]
+    assert _standing(database, tid, "alice")['streak'] == 3
+
+
+def test_finish_tournament_game_draw(database):
+    tid = _members(database)
+    out = database.finish_tournament_game(tid, "alice", "bob", None, "[]", 'normal')
+    assert out['winner_change'] == 0 and out['points'] == {"alice": 1, "bob": 1}
+    assert _user(database, "alice")["rating"] == 1200 and _user(database, "alice")["wins"] == 0
+    assert database.tournament_games(tid)[0]['winner'] is None
+    assert _standing(database, tid, "bob")['recent'] == "D"
+
+
+def test_finish_tournament_game_reports_paused(database):
+    tid = _members(database)
+    database.set_player_paused(tid, "bob", True)
+    out = database.finish_tournament_game(tid, "alice", "bob", "alice", "[]", 'normal')
+    assert out['rows']["bob"]['paused'] is True
+
+
+def test_finish_tournament_game_is_all_or_nothing(database, monkeypatch):
+    # Puan hesabi ortada patlarsa ELO ve oyun kaydi da geri alinir: yarim sonuc kalmaz
+    tid = _members(database)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("puan hesabi patladi")
+    monkeypatch.setattr(database, 'score_result', boom)
+    assert database.finish_tournament_game(tid, "alice", "bob", "alice", "[]", 'normal') is None
+    assert _user(database, "alice")['rating'] == 1200 and _user(database, "alice")['wins'] == 0
+    assert _user(database, "bob")['losses'] == 0
+    assert database.tournament_games(tid) == []
+    assert _standing(database, tid, "alice")['games_played'] == 0
+
+
+def test_finish_tournament_game_unknown_player(database):
+    tid = _members(database)
+    assert database.finish_tournament_game(tid, "alice", "ghost", "alice", "[]", 'normal') is None
+    assert _user(database, "alice")['rating'] == 1200
+    assert database.tournament_games(tid) == []

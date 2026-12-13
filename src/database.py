@@ -25,6 +25,7 @@ from psycopg2 import pool
 from psycopg2.extras import RealDictCursor
 
 import config
+from arena import score_result
 
 log = config.get_logger("database")
 
@@ -642,6 +643,70 @@ def apply_tournament_result(tid: int, username: str, points: int, new_streak: in
     except Exception as e:
         log.error("apply_tournament_result hatasi: %s", e)
         return False
+
+
+def finish_tournament_game(tid: int, p1_username: str, p2_username: str,
+                           winner_username: Optional[str], moves: str,
+                           end_reason: str = 'normal') -> Optional[Dict[str, Any]]:
+    """
+    Arena oyununun sonucunu tek islemde yazar (spec 8.2): ELO ve galibiyet/maglubiyet,
+    oyun kaydi (tournament_id ile) ve iki oyuncunun turnuva puani/serisi. Bir adim
+    basarisiz olursa hicbiri yazilmaz; None doner. Basarida:
+    {'winner_change': int, 'points': {kullanici: puan},
+     'rows': {kullanici: {'paused': bool, 'streak': yeni_seri}}}.
+    Satirlar sabit sirayla (user_id) kilitlenir: es zamanli iki oyun sonu kilitlenmez.
+    """
+    names = [p1_username, p2_username]
+    try:
+        with get_db_cursor(transaction=True) as c:
+            if not c:
+                return None
+            c.execute('SELECT user_id, username, rating FROM users WHERE username = ANY(%s) '
+                      'ORDER BY user_id FOR UPDATE', (names,))
+            users = {row['username']: row for row in c.fetchall()}
+            if p1_username not in users or p2_username not in users:
+                log.info("Turnuva oyunu yazilmadi (kayitsiz oyuncu): %s vs %s", p1_username, p2_username)
+                return None
+            change = 0
+            if winner_username is not None:
+                loser_username = p2_username if winner_username == p1_username else p1_username
+                winner, loser = users[winner_username], users[loser_username]
+                change = elo_change(winner['rating'], loser['rating'])
+                c.execute('UPDATE users SET rating = rating + %s, wins = wins + 1 WHERE user_id = %s',
+                          (change, winner['user_id']))
+                c.execute('UPDATE users SET rating = rating - %s, losses = losses + 1 WHERE user_id = %s',
+                          (change, loser['user_id']))
+            winner_id = users[winner_username]['user_id'] if winner_username is not None else None
+            c.execute('INSERT INTO games (player1_id, player2_id, winner_id, moves, end_reason, '
+                      'tournament_id) VALUES (%s, %s, %s, %s, %s, %s)',
+                      (users[p1_username]['user_id'], users[p2_username]['user_id'], winner_id,
+                       moves, end_reason, tid))
+            c.execute('SELECT user_id, streak, paused FROM tournament_players '
+                      'WHERE tournament_id = %s AND user_id = ANY(%s) ORDER BY user_id FOR UPDATE',
+                      (tid, [users[n]['user_id'] for n in names]))
+            members = {row['user_id']: row for row in c.fetchall()}
+            points: Dict[str, int] = {}
+            rows: Dict[str, Dict[str, Any]] = {}
+            for name in names:
+                member = members.get(users[name]['user_id'])
+                if member is None:
+                    continue   # turnuva uyesi degil: puan islenmez (normalde olmaz)
+                outcome = 'D' if winner_username is None else ('W' if winner_username == name else 'L')
+                pts, new_streak = score_result(outcome, member['streak'] or 0)
+                c.execute('UPDATE tournament_players SET score = score + %s, '
+                          'games_played = games_played + 1, streak = %s, '
+                          "recent = RIGHT(COALESCE(recent, '') || %s, 5) "
+                          'WHERE tournament_id = %s AND user_id = %s',
+                          (pts, new_streak, outcome, tid, member['user_id']))
+                points[name] = pts
+                rows[name] = {'paused': bool(member['paused']), 'streak': new_streak}
+            if change:
+                log.info("ELO %s +%d, %s -%d (turnuva #%s)", winner_username, change,
+                         p2_username if winner_username == p1_username else p1_username, change, tid)
+            return {'winner_change': change, 'points': points, 'rows': rows}
+    except Exception as e:
+        log.error("finish_tournament_game hatasi: %s", e)
+        return None
 
 
 def tournament_games(tid: int) -> List[Dict[str, Any]]:

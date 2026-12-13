@@ -581,13 +581,25 @@ def _finish_game(room_id: str, room: dict, reason: str = 'normal',
         with ARENAS_LOCK:
             if tid not in ARENAS or not (rated and p2_uid):
                 tid = None
-    if rated and winner_uid and loser_uid:
+    arena_outcome = None
+    if tid is not None:
+        # Turnuva oyunu: ELO, oyun kaydi ve iki oyuncunun puani tek islemde (spec 8.2);
+        # yazilamazsa hicbiri yazilmaz (None), oyun yine biter
+        arena_outcome = db.finish_tournament_game(
+            tid, str(p1_uid), str(p2_uid), str(winner_uid) if winner_uid else None, moves, reason)
+        change = arena_outcome['winner_change'] if arena_outcome else 0
+    elif rated and winner_uid and loser_uid:
         change = db.update_elo_by_username(str(winner_uid), str(loser_uid))['winner_change']
+        db.record_game(str(p1_uid), str(p2_uid), str(winner_uid), moves, reason)
+    else:
+        change = 0
+        if rated and game.winner is None and p2_uid:
+            db.record_game(str(p1_uid), str(p2_uid), None, moves, reason)  # Beraberlik (FR-10)
+
+    if winner_uid and loser_uid:
         winner_key = 'p1' if game.winner == PLAYER1_PIECE else 'p2'
         loser_key = 'p2' if winner_key == 'p1' else 'p1'
         elo_changes[winner_key], elo_changes[loser_key] = change, -change
-        db.record_game(str(p1_uid), str(p2_uid), str(winner_uid), moves, reason, tournament_id=tid)
-
         if change:  # Misafir oyunlarinda ELO bildirimi gonderilmez
             for key, piece in (('p1', PLAYER1_PIECE), ('p2', PLAYER2_PIECE)):
                 new_ratings[key] = get_user_info(_uid_of(room, piece)).get('rating', config.DEFAULT_RATING)
@@ -598,9 +610,6 @@ def _finish_game(room_id: str, room: dict, reason: str = 'normal',
                         'change': elo_changes[key],
                         'winner': piece == game.winner,
                     }, to=sid)
-    elif rated and game.winner is None and p2_uid:
-        db.record_game(str(p1_uid), str(p2_uid), None, moves, reason,
-                       tournament_id=tid)  # Beraberlik (FR-10)
 
     result = {
         'winner': game.winner,
@@ -615,7 +624,13 @@ def _finish_game(room_id: str, room: dict, reason: str = 'normal',
     arena_rows = None
     if tid is not None:
         # Hukmen galibiyet de galibiyettir (spec 3a); puanlar kullanici adina gore
-        arena_rows, result['arena'] = _arena_score(tid, room, game.winner)
+        if arena_outcome is not None:
+            result['arena'] = {'tournament_id': tid, 'points': arena_outcome['points']}
+            arena_rows = [{'username': u, 'paused': r['paused']}
+                          for u, r in arena_outcome['rows'].items()]
+        else:
+            result['arena'] = {'tournament_id': tid, 'points': {}}
+            arena_rows = db.get_standings_rows(tid)   # yalnizca duraklatma bilgisi icin
     room['result'] = result   # Oyuncu yokken biten oyuna sonradan donenlere game_joined'da verilir
     socketio.emit('game_over', result, to=room_id)
     if arena_rows is not None:
@@ -1813,22 +1828,6 @@ def _arena_requeue_now(tid: int, entries: List[Tuple[str, str]]) -> None:
         _arena_pair(tid)
     for user, tids in moves:
         _arena_pause_moved(user, tids)
-
-
-def _arena_score(tid: int, room: dict,
-                 winner: Optional[int]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Iki oyuncunun turnuva puanini/serisini isler. (oyun oncesi puan durumu satirlari,
-    game_over'a eklenen arena alani) dondurur. GAMES_LOCK altinda cagrilir."""
-    rows = db.get_standings_rows(tid)
-    streaks = {r['username']: r.get('streak') or 0 for r in rows}
-    points: Dict[str, int] = {}
-    for piece in (PLAYER1_PIECE, PLAYER2_PIECE):
-        user = str(_uid_of(room, piece))
-        outcome = 'D' if winner is None else ('W' if winner == piece else 'L')
-        pts, new_streak = arena.score_result(outcome, streaks.get(user, 0))
-        db.apply_tournament_result(tid, user, pts, new_streak, outcome)
-        points[user] = pts
-    return rows, {'tournament_id': tid, 'points': points}
 
 
 def _arena_enqueue_waiting(tid: int) -> None:
